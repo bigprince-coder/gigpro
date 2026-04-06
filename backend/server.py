@@ -1,4 +1,4 @@
-from fastapi import FastAPI, APIRouter, HTTPException, Depends, status
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, status, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
@@ -15,6 +15,8 @@ import jwt
 from enum import Enum
 import random
 import string
+from collections import defaultdict
+import time
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -31,9 +33,40 @@ SECRET_KEY = os.environ.get("SECRET_KEY", "your-secret-key-change-in-production"
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 30 * 24 * 60  # 30 days
 
+# Rate Limiting
+rate_limit_store = defaultdict(list)
+RATE_LIMIT_PER_MINUTE = int(os.environ.get("RATE_LIMIT_PER_MINUTE", 60))
+
+def rate_limit_check(request: Request):
+    """Simple rate limiting middleware"""
+    client_ip = request.client.host
+    current_time = time.time()
+    
+    # Clean old requests (older than 1 minute)
+    rate_limit_store[client_ip] = [
+        req_time for req_time in rate_limit_store[client_ip]
+        if current_time - req_time < 60
+    ]
+    
+    # Check if rate limit exceeded
+    if len(rate_limit_store[client_ip]) >= RATE_LIMIT_PER_MINUTE:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many requests. Please try again later."
+        )
+    
+    # Add current request
+    rate_limit_store[client_ip].append(current_time)
+
 # Create the main app
-app = FastAPI(title="GigPro API")
-api_router = APIRouter(prefix="/api")
+app = FastAPI(
+    title="GigPro API",
+    version="1.0.0",
+    description="Multi-service platform API for gig jobs, crypto trading, and flight booking",
+    docs_url="/api/docs" if os.environ.get("ENVIRONMENT") != "production" else None,
+    redoc_url="/api/redoc" if os.environ.get("ENVIRONMENT") != "production" else None
+)
+api_router = APIRouter(prefix="/api", dependencies=[Depends(rate_limit_check)])
 
 # ============= ENUMS =============
 class UserTier(str, Enum):
@@ -727,10 +760,12 @@ async def upgrade_to_pro(current_user: dict = Depends(get_current_user)):
 # Include router
 app.include_router(api_router)
 
+# CORS Configuration
+ALLOWED_ORIGINS = os.environ.get("ALLOWED_ORIGINS", "*").split(",")
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS if os.environ.get("ENVIRONMENT") == "production" else ["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
