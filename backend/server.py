@@ -17,6 +17,8 @@ import random
 import string
 from collections import defaultdict
 import time
+import httpx
+import asyncio
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -200,6 +202,60 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
     except jwt.JWTError:
         raise HTTPException(status_code=401, detail="Invalid token")
 
+# ============= ADZUNA API CLIENT =============
+
+class AdzunaClient:
+    """Client for Adzuna Jobs API"""
+    
+    BASE_URL = "https://api.adzuna.com/v1/api/jobs"
+    
+    def __init__(self, app_id: str, app_key: str):
+        self.app_id = app_id
+        self.app_key = app_key
+        self.client = httpx.AsyncClient(timeout=10.0)
+    
+    async def search_jobs(
+        self,
+        country: str = "us",
+        search_query: str = "",
+        location: str = None,
+        page: int = 1,
+        results_per_page: int = 20
+    ) -> Dict:
+        """Search for jobs using Adzuna API"""
+        try:
+            params = {
+                'app_id': self.app_id,
+                'app_key': self.app_key,
+                'results_per_page': min(results_per_page, 50),
+                'what': search_query
+            }
+            
+            if location:
+                params['where'] = location
+            
+            url = f"{self.BASE_URL}/{country}/search/{page}"
+            
+            logger.info(f"Fetching jobs from Adzuna: {search_query} in {location or 'any location'}")
+            
+            response = await self.client.get(url, params=params)
+            response.raise_for_status()
+            
+            return response.json()
+        except httpx.HTTPError as e:
+            logger.error(f"Adzuna API error: {str(e)}")
+            # Fall back to empty results on error
+            return {"results": [], "count": 0}
+    
+    async def close(self):
+        """Close the HTTP client"""
+        await self.client.aclose()
+
+# Initialize Adzuna client
+adzuna_app_id = os.environ.get("ADZUNA_APP_ID", "")
+adzuna_app_key = os.environ.get("ADZUNA_APP_KEY", "")
+adzuna_client = AdzunaClient(adzuna_app_id, adzuna_app_key) if adzuna_app_id and adzuna_app_key else None
+
 # ============= AUTH ROUTES =============
 
 @api_router.post("/auth/signup")
@@ -279,42 +335,56 @@ async def update_profile(profile: UserProfile, current_user: dict = Depends(get_
 
 # ============= JOB ROUTES =============
 
-def generate_mock_jobs(count: int = 20) -> List[Dict]:
-    job_titles = [
-        "Senior Software Engineer", "Full Stack Developer", "Data Scientist",
-        "Product Manager", "UX/UI Designer", "DevOps Engineer",
-        "Mobile App Developer", "Content Writer", "Digital Marketing Specialist",
-        "Graphic Designer", "Virtual Assistant", "Customer Support Rep",
-        "Sales Representative", "Business Analyst", "Project Manager"
-    ]
-    companies = ["TechCorp", "InnovateLabs", "DataWorks", "CloudSystems", "AgileTeam", 
-                 "StartupHub", "Digital Solutions", "Global Services", "CreativeMind", "ProConsulting"]
-    sources = [JobSource.LINKEDIN, JobSource.UPWORK, JobSource.FIVERR, 
-               JobSource.INDEED, JobSource.TOTALJOBS, JobSource.CVLIBRARY]
-    job_types = ["full-time", "part-time", "contract", "freelance"]
-    locations = ["Remote", "New York", "London", "San Francisco", "Berlin", "Toronto", "Sydney"]
-    skills_pool = ["Python", "JavaScript", "React", "Node.js", "AWS", "Docker", 
-                   "SQL", "MongoDB", "TypeScript", "Java", "C++", "Go"]
+def parse_adzuna_job(job_data: dict) -> dict:
+    """Convert Adzuna job data to our format"""
+    company_name = job_data.get('company', {}).get('display_name', 'Unknown Company')
+    location_data = job_data.get('location', {})
+    location_str = location_data.get('display_name', 'Remote')
     
-    jobs = []
-    for i in range(count):
-        job_skills = random.sample(skills_pool, k=random.randint(2, 5))
-        job = {
-            "id": str(uuid.uuid4()),
-            "title": random.choice(job_titles),
-            "company": random.choice(companies),
-            "source": random.choice(sources),
-            "description": f"We are looking for a talented professional to join our team. This is an exciting opportunity to work on cutting-edge projects.",
-            "pay_rate": f"${random.randint(50, 200)}/hr" if random.random() > 0.5 else f"${random.randint(60, 150)}k/year",
-            "skills": job_skills,
-            "location": random.choice(locations),
-            "job_type": random.choice(job_types),
-            "remote": random.random() > 0.3,
-            "posted_date": datetime.utcnow(),
-            "visible_to_free": random.random() > 0.2
-        }
-        jobs.append(job)
-    return jobs
+    # Extract salary information
+    salary_min = job_data.get('salary_min')
+    salary_max = job_data.get('salary_max')
+    if salary_min and salary_max:
+        pay_rate = f"${int(salary_min):,} - ${int(salary_max):,}/year"
+    elif salary_min:
+        pay_rate = f"${int(salary_min):,}+/year"
+    else:
+        pay_rate = "Competitive"
+    
+    # Determine job source based on redirect URL or category
+    redirect_url = job_data.get('redirect_url', '')
+    if 'indeed' in redirect_url.lower():
+        source = 'indeed'
+    elif 'linkedin' in redirect_url.lower():
+        source = 'linkedin'
+    elif 'monster' in redirect_url.lower():
+        source = 'upwork'  # Map to available sources
+    else:
+        source = 'indeed'  # Default to indeed
+    
+    # Extract skills from category or title (basic extraction)
+    title = job_data.get('title', '')
+    skills = []
+    skill_keywords = ['Python', 'JavaScript', 'React', 'Node.js', 'AWS', 'Docker', 'SQL', 'MongoDB']
+    for keyword in skill_keywords:
+        if keyword.lower() in title.lower():
+            skills.append(keyword)
+    
+    return {
+        "id": str(job_data.get('id', uuid.uuid4())),
+        "title": job_data.get('title', 'Untitled Position'),
+        "company": company_name,
+        "source": source,
+        "description": job_data.get('description', 'No description available')[:500],  # Limit length
+        "pay_rate": pay_rate,
+        "skills": skills,
+        "location": location_str.split(',')[0] if ',' in location_str else location_str,
+        "job_type": job_data.get('contract_type', 'permanent'),
+        "remote": 'remote' in location_str.lower() or 'remote' in title.lower(),
+        "posted_date": datetime.utcnow(),
+        "visible_to_free": True,
+        "external_url": redirect_url
+    }
 
 @api_router.get("/jobs")
 async def get_jobs(
@@ -322,16 +392,68 @@ async def get_jobs(
     source: Optional[JobSource] = None,
     job_type: Optional[str] = None,
     remote: Optional[bool] = None,
+    location: Optional[str] = None,
+    page: int = 1,
     current_user: dict = Depends(get_current_user)
 ):
-    jobs = generate_mock_jobs(30)
+    try:
+        # Use Adzuna API if available
+        if adzuna_client:
+            search_query = search or "software developer"  # Default search
+            location_query = location
+            
+            logger.info(f"Fetching jobs from Adzuna API: query='{search_query}', location='{location_query}'")
+            
+            # Fetch from Adzuna
+            adzuna_response = await adzuna_client.search_jobs(
+                country="us",
+                search_query=search_query,
+                location=location_query,
+                page=page,
+                results_per_page=20
+            )
+            
+            jobs = []
+            for job_data in adzuna_response.get('results', []):
+                try:
+                    parsed_job = parse_adzuna_job(job_data)
+                    
+                    # Apply filters
+                    if source and parsed_job['source'] != source:
+                        continue
+                    if job_type and parsed_job['job_type'] != job_type:
+                        continue
+                    if remote is not None and parsed_job['remote'] != remote:
+                        continue
+                    
+                    jobs.append(parsed_job)
+                except Exception as e:
+                    logger.error(f"Error parsing Adzuna job: {str(e)}")
+                    continue
+            
+            total = adzuna_response.get('count', len(jobs))
+            logger.info(f"Successfully fetched {len(jobs)} jobs from Adzuna (total available: {total})")
+            
+            return {"jobs": jobs, "total": total, "page": page}
+        else:
+            # Fallback to mock data if Adzuna not configured
+            logger.warning("Adzuna API not configured, using fallback mock data")
+            return get_mock_jobs(search, source, job_type, remote, current_user)
+        
+    except Exception as e:
+        logger.error(f"Error fetching jobs from Adzuna: {str(e)}")
+        # Fallback to mock on error
+        return get_mock_jobs(search, source, job_type, remote, current_user)
+
+def get_mock_jobs(search, source, job_type, remote, current_user):
+    """Fallback mock job data"""
+    jobs = generate_mock_jobs(20)
     
     if current_user["tier"] == UserTier.FREE:
-        jobs = [j for j in jobs if j["visible_to_free"]]
-    
+        jobs = [j for j in jobs if j.get("visible_to_free", True)]
     if search:
         search_lower = search.lower()
-        jobs = [j for j in jobs if search_lower in j["title"].lower() or search_lower in j["description"].lower()]
+        jobs = [j for j in jobs if search_lower in j["title"].lower()]
     if source:
         jobs = [j for j in jobs if j["source"] == source]
     if job_type:
@@ -339,7 +461,34 @@ async def get_jobs(
     if remote is not None:
         jobs = [j for j in jobs if j["remote"] == remote]
     
-    return {"jobs": jobs, "total": len(jobs)}
+    return {"jobs": jobs, "total": len(jobs), "page": 1}
+
+def generate_mock_jobs(count: int = 20) -> List[Dict]:
+    """Generate mock jobs as fallback"""
+    job_titles = [
+        "Software Engineer", "Full Stack Developer", "Product Manager",
+        "UX Designer", "Data Analyst", "DevOps Engineer"
+    ]
+    companies = ["TechCorp", "InnovateLabs", "DataWorks"]
+    
+    jobs = []
+    for i in range(count):
+        job = {
+            "id": str(uuid.uuid4()),
+            "title": random.choice(job_titles),
+            "company": random.choice(companies),
+            "source": "indeed",
+            "description": "Exciting opportunity to join our team.",
+            "pay_rate": f"${random.randint(80, 140)}k/year",
+            "skills": ["Python", "JavaScript"],
+            "location": random.choice(["Remote", "New York", "San Francisco"]),
+            "job_type": "full-time",
+            "remote": random.random() > 0.5,
+            "posted_date": datetime.utcnow(),
+            "visible_to_free": True
+        }
+        jobs.append(job)
+    return jobs
 
 @api_router.post("/jobs/{job_id}/apply")
 async def apply_to_job(job_id: str, notes: Optional[str] = None, current_user: dict = Depends(get_current_user)):
