@@ -22,7 +22,6 @@ const EXPO_PUBLIC_BACKEND_URL = process.env.EXPO_PUBLIC_BACKEND_URL;
 interface WalletData {
   user_id: string;
   fiat_balance: number;
-  crypto_holdings: { [key: string]: number };
   reward_points: number;
 }
 

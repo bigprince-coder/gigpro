@@ -30,20 +30,6 @@ export default function TabsLayout() {
         }}
       />
       <Tabs.Screen
-        name="crypto"
-        options={{
-          title: 'Crypto',
-          tabBarIcon: ({ color, size }) => <Ionicons name="logo-bitcoin" size={size} color={color} />,
-        }}
-      />
-      <Tabs.Screen
-        name="flights"
-        options={{
-          title: 'Flights',
-          tabBarIcon: ({ color, size }) => <Ionicons name="airplane" size={size} color={color} />,
-        }}
-      />
-      <Tabs.Screen
         name="wallet"
         options={{
           title: 'Wallet',
